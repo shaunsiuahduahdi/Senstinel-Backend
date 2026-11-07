@@ -1,0 +1,14 @@
+{
+  "1": {
+    "Light_Intensity": {
+      "median": 341.0,
+      "low": 314.0,
+      "high": 397.05
+    },
+    "Sound_Level": {
+      "median": 2.0,
+      "low": 1.0,
+      "high": 5.0
+    }
+  }
+}
