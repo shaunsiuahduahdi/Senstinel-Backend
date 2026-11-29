@@ -8,10 +8,22 @@ BAUD = 9600                     # must match Serial.begin() in your sketch
 API = "http://localhost:8000"
 KEY = "sensy-nels"              # must match DEVICE_KEY in api/.env
 
-ARMS_EVERY = 2.0                # seconds between arm-state checks
+# The arms rarely change, so checking every reading just adds a round trip
+# that eats into the window before the next line arrives.
+ARMS_EVERY = 10.0
 
 ser = serial.Serial(PORT, BAUD, timeout=2)
+
+# Anything the Arduino printed while this script wasn't running is already
+# stale. Throw it away rather than reporting it as dropped on the first loop.
+ser.reset_input_buffer()
+
 print(f"Reading {PORT}...")
+
+# One session instead of a fresh connection per request. On a local API this
+# saves the TCP handshake every couple of seconds, which is most of the
+# overhead.
+http = requests.Session()
 
 last_arms = None
 last_arms_check = 0.0
@@ -26,9 +38,9 @@ def sync_arms():
     last_arms_check = time.time()
 
     try:
-        wanted = requests.get(f"{API}/arms", timeout=2).json()["folded"]
-    except requests.RequestException:
-        return
+        wanted = http.get(f"{API}/arms", timeout=2).json()["folded"]
+    except (requests.RequestException, ValueError, KeyError):
+        return      # API slow or down — leave the arms where they are
 
     if wanted != last_arms:
         ser.write(b"F\n" if wanted else b"U\n")
@@ -36,36 +48,58 @@ def sync_arms():
         print(f"arms -> {'folded' if wanted else 'open'}")
 
 
-def newest_line():
+def parse(raw):
     """
-    Drain everything waiting and return only the most recent reading.
+    Return (plant_id, temp, hum, light, sound) if the line is a reading,
+    otherwise None.
 
-    This is the important part. The Arduino prints every 2 s whether or not
-    we are keeping up, so if a POST ever takes longer than that, lines pile
-    up in the serial buffer and readline() starts handing back old ones. The
-    lag then grows forever — which is why readings felt minutes behind.
+    The sketch also prints comments like "# folding" and "DHT read failed",
+    so a line being present does not mean it carries data.
+    """
+    parts = raw.split(",")
+    if len(parts) != 5:
+        return None
 
-    Dropping stale lines is the right trade here: we want the current state
-    of the room, not a complete history of it.
+    try:
+        return (int(parts[0]),) + tuple(float(p) for p in parts[1:])
+    except ValueError:
+        return None
+
+
+def newest_reading():
+    """
+    Drain the serial buffer and return the most recent VALID reading.
+
+    The Arduino prints on its own schedule whether or not we are keeping up,
+    so if a POST takes longer than its interval, lines queue in the buffer and
+    readline() starts handing back old ones. The lag then grows forever.
+
+    Only readings count toward the backlog — a comment line must not be able
+    to displace a real reading, or nothing gets posted at all.
     """
     latest = None
     dropped = 0
 
     # One blocking read so we don't spin when nothing is arriving.
-    line = ser.readline().decode(errors="ignore").strip()
-    if line:
-        latest = line
+    first = ser.readline().decode(errors="ignore").strip()
+    if first:
+        latest = parse(first)
 
-    # Then take anything else already buffered, keeping only the last.
+    # Then anything else already buffered, keeping only the last valid one.
     while ser.in_waiting:
-        line = ser.readline().decode(errors="ignore").strip()
-        if line:
+        raw = ser.readline().decode(errors="ignore").strip()
+        if not raw:
+            continue
+        reading = parse(raw)
+        if reading:
             if latest:
                 dropped += 1
-            latest = line
+            latest = reading
 
-    if dropped:
-        print(f"(dropped {dropped} stale reading{'s' if dropped > 1 else ''})")
+    # One is normal timing jitter. A climbing number means the POSTs are
+    # slower than the sketch interval — raise INTERVAL_MS in the sketch.
+    if dropped > 1:
+        print(f"(behind by {dropped} readings — check the POST timings)")
 
     return latest
 
@@ -73,21 +107,11 @@ def newest_line():
 while True:
     sync_arms()
 
-    line = newest_line()
-    if not line:
+    reading = newest_reading()
+    if not reading:
         continue
 
-    parts = line.split(",")
-
-    # Sketch prints: plant_id,temperature,humidity,light,sound
-    if len(parts) != 5:
-        continue
-
-    try:
-        plant_id = int(parts[0])
-        temp, hum, light, sound = (float(p) for p in parts[1:])
-    except ValueError:
-        continue
+    plant_id, temp, hum, light, sound = reading
 
     data = {
         "Timestamp": datetime.now(timezone.utc).isoformat(),
@@ -100,13 +124,18 @@ while True:
 
     started = time.time()
     try:
-        r = requests.post(f"{API}/readings", json=data,
-                          headers={"X-Device-Key": KEY}, timeout=5)
-        took = time.time() - started
+        r = http.post(f"{API}/readings", json=data,
+                      headers={"X-Device-Key": KEY}, timeout=5)
+        took = (time.time() - started) * 1000
 
-        # If this ever approaches your sketch's INTERVAL_MS, that is the
+        # If this approaches your sketch's INTERVAL_MS, that is the
         # bottleneck and the backlog will keep growing.
-        flag = "  <-- SLOW" if took > 1.0 else ""
-        print(f"{r.status_code} {took*1000:.0f}ms{flag} {data}")
+        flag = "  <-- SLOW" if took > 1000 else ""
+
+        if r.status_code == 201:
+            print(f"201 {took:.0f}ms{flag}  "
+                  f"T {temp:.1f}  H {hum:.1f}  L {light:.0f}  S {sound:.0f}")
+        else:
+            print(f"{r.status_code} {took:.0f}ms  {r.text[:160]}")
     except requests.RequestException as e:
         print(f"API unreachable: {type(e).__name__}")

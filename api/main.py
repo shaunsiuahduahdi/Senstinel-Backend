@@ -1,555 +1,661 @@
 """
-FastAPI between the serial bridge and Supabase, with anomaly scoring.
+Senstinels hub — writes readings to Supabase.
 
-    uvicorn main:app --reload --port 8000
+    uvicorn main:app --host 0.0.0.0 --port 8000
+
+The dashboard reads Supabase directly, so this process only ever writes.
+If a row is in the table, the dashboard will show it; nothing here sits in
+the way.
+
+Scene 1  Storage   is anything spoiling in there, and when was it last opened
+Scene 2  Room      is the aircon cooling a room with nobody in it
 """
 
-import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
-import joblib
-import numpy as np
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 from supabase import create_client
 
+import insight as insight_mod
+
 load_dotenv()
 
-import insight
-import setup_model
-import telegram
+VERSION = "v38.3"
 
-DEVICE_KEY = os.environ["DEVICE_KEY"]
+DEVICE_KEY = os.getenv("DEVICE_KEY", "sensy-nels")
+TABLE = os.getenv("SUPABASE_TABLE", "scene_readings")
 
-supabase = create_client(
-    os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"]
-)
+# --- scenes ---------------------------------------------------------------
+# Thresholds live here so you can tune them without hunting through the
+# rules. Keep SCENES[1] in step with the matching constants in the ESP32
+# sketch, or the buzzer and the dashboard will disagree.
 
-# Only these are scored. Temperature and humidity are still read, stored and
-# charted — the DHT11 is just too noisy to train on right now, and feeding it
-# to the model produced constant false flags. Add them back here (and retrain)
-# once the sensor is replaced.
-FEATURES = ["Light_Intensity", "Sound_Level"]
-
-# Everything the device sends, used for the written explanation and the
-# Telegram alert so they still mention the full picture.
-ALL_SENSORS = [
-    "Ambient_Temperature",
-    "Humidity",
-    "Light_Intensity",
-    "Sound_Level",
-]
-
-MODEL_PATH = os.getenv("MODEL_PATH", "plant_1_isolation_forest.pkl")
-
-# Optional on purpose. You cannot train a model before you have data, so the
-# API has to run and store readings with no model at all. Scoring switches on
-# by itself once the file exists.
-model = None
-if Path(MODEL_PATH).exists():
-    loaded = joblib.load(MODEL_PATH)
-    model = loaded["model"] if isinstance(loaded, dict) else loaded
-    print(f"Model loaded: {type(model).__name__}, features={FEATURES}")
-else:
-    print(f"No {MODEL_PATH} — COLLECT MODE. Readings stored, nothing scored.")
-
-# --- Normal ranges, used to name the guilty sensor ------------------------
-# The model decides WHETHER a reading is odd. These ranges decide WHICH
-# sensor to blame. They must match the plant the model was trained on:
-# plant 2's normal humidity sits around 32%, which would look alarming
-# against plant 1's numbers and get blamed every time.
-#
-# Preferred source is baselines.json (see make_baseline.py). If a plant is
-# missing from that file, the ranges are derived from the model itself by
-# sampling the input space and keeping what it calls normal. That is coarser
-# but always matches whichever .pkl is loaded, so swapping models can never
-# silently point at the wrong sensor.
-
-BASELINE_FILE = Path("baselines.json")
-
-# Plausible sensor ranges, only used for the derive-from-model fallback.
-SEARCH_SPACE = {
-    "Ambient_Temperature": (0.0, 50.0),
-    "Humidity": (0.0, 100.0),
-    "Light_Intensity": (0.0, 1023.0),
-    "Sound_Level": (0.0, 1023.0),
+SCENES = {
+    1: {
+        "name": "Storage",
+        "damp_above": 70.0,
+        "warm_above": 28.0,
+        # The door is a SPIKE in light against this cube's own recent range,
+        # not a fixed number. A cupboard that lives at 40 and one that lives
+        # at 600 both work without retuning, and a torch on the LDR reads as
+        # open either way. Below: the smallest jump that counts, so a cube
+        # sitting in a steady dark place does not open its own door on noise.
+        "door_spike_min": 40,
+        "stale_after_hours": 8,
+        # Opening the door counts as acknowledging the alarm. It stays quiet
+        # this long afterwards, then re-arms if the problem is still there —
+        # so hushing it is never the same as fixing it.
+        "snooze_seconds": 60,
+        # Only these can raise an anomaly. Light moves every time the door
+        # is worked, which is normal behaviour, not a fault.
+        "watch": ("temperature", "humidity"),
+    },
+    2: {
+        "name": "Room",
+        "cold_below": 26.0,
+        "dry_below": 60.0,
+        # How long someone counts as present after the PIR last fired. The
+        # sensor reports movement, not people, so this is the grace period
+        # that stops a still moment reading as an empty room.
+        "presence_hold_seconds": 30,
+        # Nothing. This scene has exactly one anomaly — cooling an empty
+        # room — and it comes from the rule below, not from a sensor
+        # drifting. Add "temperature" here to turn the baseline back on.
+        "watch": (),
+    },
 }
 
+# What to print on the dashboard's "Caused by" line when the anomaly came
+# from a rule rather than from one sensor going odd.
+FLAG_LABEL = {
+    "damp": "Humidity",
+    "warm": "Temperature",
+    "forgotten": "Nobody checking",
+    "cooling_empty": "Empty room",
+}
 
-def derive_baseline_from_model(samples: int = 120000) -> dict:
-    """Sample the input space, keep what the model calls normal, describe it."""
-    rng = np.random.default_rng(0)
-    X = np.column_stack(
-        [rng.uniform(*SEARCH_SPACE[f], samples) for f in FEATURES]
+# --- Supabase, required ---------------------------------------------------
+# Not optional any more. Silently falling back to memory is what made the
+# empty dashboard so hard to diagnose — better to refuse to start.
+
+url = os.getenv("SUPABASE_URL")
+service_key = os.getenv("SUPABASE_SERVICE_KEY")
+
+if not url or not service_key:
+    raise SystemExit(
+        "\n  SUPABASE_URL and SUPABASE_SERVICE_KEY must be set in api/.env\n"
     )
-    accepted = X[model.predict(X) == 1]
 
-    if accepted.size == 0:
-        raise RuntimeError("Model rejected every sampled point")
+supabase = create_client(url, service_key)
 
-    return {
-        f: {
-            "median": round(float(np.median(accepted[:, i])), 2),
-            "low": round(float(np.percentile(accepted[:, i], 2)), 2),
-            "high": round(float(np.percentile(accepted[:, i], 98)), 2),
-        }
-        for i, f in enumerate(FEATURES)
-    }
+# Printed so you can tell at a glance whether the process that is actually
+# running is the file you just edited. Two copies of the project in two
+# folders look identical from the dashboard, and the symptom — columns
+# silently staying null — looks like a database problem rather than a stale
+# process. Bump VERSION whenever the row shape changes.
+print(f"Senstinels {VERSION}")
+print(f"Running:  {Path(__file__).resolve()}")
+print(f"Supabase: {url}")
+print(f"Table:    {TABLE}")
+print(f"Groq:     {'set' if os.getenv('GROQ_API_KEY') else 'MISSING — no explanations'}")
 
-
-def load_baselines() -> dict:
-    if BASELINE_FILE.exists():
-        data = json.loads(BASELINE_FILE.read_text())
-        print(f"Baselines loaded for plant(s): {sorted(data)}")
-        return data
-    print("No baselines.json — ranges will be derived from the model")
-    return {}
-
-
-BASELINES = load_baselines()
-DERIVED_BASELINE: dict = {}
-
-LABELS = {
-    "Ambient_Temperature": "Temperature",
-    "Humidity": "Humidity",
-    "Light_Intensity": "Light",
-    "Sound_Level": "Sound",
+# Fail loudly at startup rather than on the first reading. A column added in
+# a later version but never migrated makes every insert fail with PGRST204,
+# and from the dashboard that looks exactly like a sensor gone quiet — so
+# check each one by name and say which is missing.
+EXPECTED = {
+    "id": "bigserial primary key",
+    "recorded_at": "timestamptz not null default now()",
+    "spoke": "integer not null",
+    "temperature": "real",
+    "humidity": "real",
+    "light": "real",
+    "sound": "real",
+    "motion": "boolean",
+    "still_seconds": "integer",
+    "buzzer": "boolean",
+    "door_open": "boolean",
+    "occupied": "boolean",
+    "ac_on": "boolean",
+    "flagged": "boolean not null default false",
+    "reasons": "text[]",
+    "anomaly_score": "real",
+    "anomaly_sensor": "text",
+    "insight": "jsonb",
 }
 
-# How far outside its learned range a value must go before it is flagged on
-# its own, as a fraction of that range's width. Isolation Forest is built to
-# catch odd COMBINATIONS and is weak when one sensor goes extreme while the
-# others look normal — with four features a random tree only splits on any
-# given one about a quarter of the time, so a lone spike gets averaged away.
-# Sound is exactly that kind of sensor, so it needs a direct check too.
-OUT_OF_RANGE_MARGIN = float(os.getenv("OUT_OF_RANGE_MARGIN", "0.5"))
+try:
+    supabase.table(TABLE).select("id").limit(1).execute()
+except Exception as e:
+    raise SystemExit(
+        f"\n  Cannot read table '{TABLE}': {e}\n"
+        f"  Run db.sql in the Supabase SQL Editor.\n"
+    )
 
+missing = []
+for column in EXPECTED:
+    try:
+        supabase.table(TABLE).select(column).limit(1).execute()
+    except Exception:
+        missing.append(column)
 
-def out_of_range(values: dict, plant_id: int) -> list:
-    """Sensors so far outside their normal range that the model's opinion
-    doesn't matter."""
-    baseline = baseline_for(plant_id)
-    guilty = []
+if missing:
+    # Emitted as SQL you can paste straight in, rather than a description of
+    # SQL you then have to write.
+    adds = ",\n".join(
+        f"  add column if not exists {c:<14} {EXPECTED[c]}" for c in missing
+    )
+    raise SystemExit(
+        f"\n  Table '{TABLE}' is missing: {', '.join(missing)}\n\n"
+        f"  Paste this into the Supabase SQL Editor, run it, then start "
+        f"again:\n\n"
+        f"alter table {TABLE}\n{adds};\n\n"
+        f"notify pgrst, 'reload schema';\n\n"
+        f"  The notify is not optional — PostgREST caches the column list, "
+        f"and without it writes keep failing for a minute after the columns "
+        f"exist.\n"
+    )
 
-    for feature, value in values.items():
-        base = baseline[feature]
-        margin = (base["high"] - base["low"]) * OUT_OF_RANGE_MARGIN
-        if value < base["low"] - margin or value > base["high"] + margin:
-            guilty.append(LABELS[feature])
+print("Table check: OK\n")
 
-    return guilty
-
-
-# A run of anomalies gets re-explained at most this often.
-COOLDOWN_MINUTES = int(os.getenv("INSIGHT_COOLDOWN_MINUTES", "30"))
-
-print(
-    f"Groq key: {'set' if os.getenv('GROQ_API_KEY') else 'MISSING'} | "
-    f"Telegram: {'set' if telegram.enabled() else 'MISSING (token or chat id)'} | "
-    f"Insight cooldown: {COOLDOWN_MINUTES} min"
-)
-
-app = FastAPI(title="Plant Monitor API")
+app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(","),
+    allow_origins=["*"],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
 
-def baseline_for(plant_id: int) -> dict:
-    """Ranges for one plant, falling back to model-derived ranges."""
-    global DERIVED_BASELINE
-
-    known = BASELINES.get(str(plant_id))
-    if known:
-        return known
-
-    if not DERIVED_BASELINE:
-        DERIVED_BASELINE = derive_baseline_from_model()
-        print(
-            f"Plant {plant_id} not in baselines.json. Derived from the model:"
-        )
-        for f in FEATURES:
-            b = DERIVED_BASELINE[f]
-            print(f"  {f:22} {b['low']:8.1f} .. {b['high']:8.1f}")
-        print("  Run make_baseline.py for sharper ranges.")
-
-    return DERIVED_BASELINE
-
-
-def blame_sensors(values: dict, plant_id: int) -> str:
-    """
-    Name the sensor(s) responsible for an anomaly.
-
-    First pass: anything outside its normal range is guilty.
-    If nothing is outside (the forest flagged an odd *combination* of
-    otherwise-normal values) fall back to whichever sensor sits furthest
-    from its median, so the field is never empty when is_anomaly is true.
-    """
-    baseline = baseline_for(plant_id)
-
-    guilty = []
-    for feature, value in values.items():
-        base = baseline[feature]
-        if value < base["low"] or value > base["high"]:
-            guilty.append(LABELS[feature])
-
-    if guilty:
-        return ", ".join(guilty)
-
-    def drift(feature: str) -> float:
-        base = baseline[feature]
-        spread = (base["high"] - base["low"]) / 2
-        return abs(values[feature] - base["median"]) / spread
-
-    worst = max(values, key=drift)
-    return f"{LABELS[worst]} (combination)"
-
-
 class Reading(BaseModel):
+    spoke: int = Field(alias="Plant_ID")
+    temperature: float = Field(alias="Ambient_Temperature")
+    humidity: float = Field(alias="Humidity")
+
+    # Each spoke sends only what it has, so everything past this is optional.
+    light: Optional[float] = Field(default=None, alias="Light_Intensity")
+    sound: Optional[float] = Field(default=None, alias="Sound_Level")
+    motion: Optional[bool] = Field(default=None, alias="Motion")
+    still_seconds: Optional[int] = Field(default=None, alias="Still_Seconds")
+    buzzer: Optional[bool] = Field(default=None, alias="Buzzer")
+
     model_config = ConfigDict(populate_by_name=True)
 
-    recorded_at: str = Field(alias="Timestamp")
-    plant_id: int = Field(alias="Plant_ID")
-    ambient_temperature: float = Field(alias="Ambient_Temperature", ge=-40, le=85)
-    humidity: float = Field(alias="Humidity", ge=0, le=100)
-    light_intensity: float = Field(alias="Light_Intensity", ge=0, le=1023)
-    sound_level: float = Field(alias="Sound_Level", ge=0, le=1023)
+
+# Flags currently raised per spoke, so an explanation is generated once when
+# something starts rather than once per reading.
+active_flags = {spoke: set() for spoke in SCENES}
+last_opened = {}
+last_motion = {}
+snooze_until = {}
+
+# Demo override. The PIR is awkward to hold still for on a desk, so the
+# dashboard can declare the room empty. It never fakes a reading — only the
+# presence decision is forced, and the tile says so on screen.
+force_empty = {}
 
 
-class Verdict(BaseModel):
-    id: int
-    plant_id: int
-    recorded_at: str
+def storage_rules(r: Reading, scene: dict, ranges: dict):
+    """
+    Scene 1 — is anything spoiling, and when was this last opened.
 
-    is_anomaly: bool
-    anomaly_score: float
+    Returns (flags, state). The state is what the dashboard's own panels
+    read, so the door tile and the buzzer can never disagree about whether
+    the door is open — there is one place that decides.
+    """
+    flags = []
+    now = datetime.now(timezone.utc)
 
-    # Same order as FEATURES — only filled in when is_anomaly is true
-    anomaly_data: Optional[List[float]] = None
-    # which sensor(s) caused it — null when the reading is normal
-    anomaly_sensor: Optional[str] = None
+    # The door is a spike above this cube's own normal light, not a fixed
+    # threshold. Until there is enough history to know what normal is, the
+    # door reads closed — better than calling it open on every reading.
+    door_open = False
+    light_range = ranges.get("light")
+    if r.light is not None and light_range:
+        low, high = light_range
+        margin = max((high - low) * 0.5, scene["door_spike_min"])
+        door_open = r.light > high + margin
+
+    if door_open:
+        last_opened[r.spoke] = now
+
+    if r.humidity >= scene["damp_above"]:
+        flags.append(("damp", f"Humidity {r.humidity:.0f}% — mould risk"))
+
+    if r.temperature >= scene["warm_above"]:
+        flags.append(("warm", f"{r.temperature:.1f}C — too warm for storage"))
+
+    # Forgotten food: conditions are poor and nobody has looked in days.
+    opened = last_opened.get(r.spoke)
+    if opened and flags:
+        hours = (now - opened).total_seconds() / 3600
+        if hours >= scene["stale_after_hours"]:
+            flags.append(
+                ("forgotten", f"Not opened in {hours:.0f}h while conditions are poor")
+            )
+
+    return flags, {"door_open": door_open}
 
 
-def _parse(ts: str) -> datetime:
-    """Timestamps arrive as ISO strings; Postgres may hand them back with Z."""
-    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+def room_rules(r: Reading, scene: dict, ranges: dict):
+    """
+    Scene 2 — is the aircon cooling an empty room.
 
+    Returns (flags, state) so the dashboard's Presence and Aircon tiles read
+    the same two booleans the anomaly is decided from.
+    """
+    now = datetime.now(timezone.utc)
+    hold = scene["presence_hold_seconds"]
 
-class ChatMessage(BaseModel):
-    role: str
-    content: str
+    # When the PIR last fired, tracked here rather than trusted from the
+    # board. A sketch that forgets to reset its own counter would otherwise
+    # leave the room looking empty while someone is waving at the sensor.
+    if r.motion:
+        last_motion[r.spoke] = now
+    elif r.still_seconds is not None and r.still_seconds < hold:
+        # The board says it saw movement more recently than we did.
+        last_motion[r.spoke] = now - timedelta(seconds=r.still_seconds)
 
+    seen = last_motion.get(r.spoke)
+    # Never seen the PIR fire since this process started: that is "no motion
+    # yet", not "motion a long time ago", so report a still count past the
+    # hold rather than None.
+    still = int((now - seen).total_seconds()) if seen else hold + 1
+    occupied = still <= hold
 
-class ChatRequest(BaseModel):
-    plant_id: int = 1
-    messages: List[ChatMessage]
+    if force_empty.get(r.spoke):
+        occupied = False
+        still = max(still, hold + 1)
 
+    cold = r.temperature <= scene["cold_below"]
 
-class ChatReply(BaseModel):
-    reply: str
+    # An air conditioner dehumidifies as a side effect. A cool evening drops
+    # temperature but not humidity, so without this every breeze through an
+    # empty room would read as wasted cooling.
+    dry = r.humidity <= scene["dry_below"]
+    ac_on = cold and dry
 
-
-@app.post("/readings", response_model=Verdict, status_code=201)
-def ingest(
-    reading: Reading,
-    background: BackgroundTasks,
-    x_device_key: Optional[str] = Header(default=None),
-):
-    if x_device_key != DEVICE_KEY:
-        raise HTTPException(status_code=401, detail="Bad or missing device key")
-
-    # Everything, for storage and for the explanation.
-    all_values = {
-        "Ambient_Temperature": reading.ambient_temperature,
-        "Humidity": reading.humidity,
-        "Light_Intensity": reading.light_intensity,
-        "Sound_Level": reading.sound_level,
-    }
-
-    # Just the scored subset, for the model and the blame check.
-    values = {f: all_values[f] for f in FEATURES}
-
-    # A calibration session, if one is running, takes this reading. When the
-    # target is reached it trains and returns a result, and we load the new
-    # model straight away so the very next reading is scored.
-    trained = setup_model.add_to_session(values)
-    if trained:
-        reload_model()
-        print(f"Calibration complete: trained on {trained['rows']} readings")
-
-    if model is None:
-        # Collect mode — store the reading, score nothing.
-        is_anomaly = False
-        score = 0.0
-        extreme = []
-    else:
-        # Plain numpy, not a DataFrame — pandas is deliberately not a
-        # dependency here. The model is trained on numpy too, so there are no
-        # feature-name warnings.
-        X = np.array([[values[f] for f in FEATURES]])
-        is_anomaly = bool(model.predict(X)[0] == -1)
-        score = float(model.decision_function(X)[0])
-
-        # Either signal is enough: the model catches odd combinations, the
-        # range check catches a single sensor going extreme.
-        extreme = out_of_range(values, reading.plant_id)
-        if extreme:
-            is_anomaly = True
-
-    # ========================================================
-    # CREATE ANOMALY DATA LIST
-    # ========================================================
-
-    anomaly_data = None
-    anomaly_sensor = None
-
-    if is_anomaly:
-        anomaly_data = [values[f] for f in FEATURES]
-        # A sensor that is plainly out of range is named directly; otherwise
-        # fall back to comparing against the learned ranges.
-        anomaly_sensor = (
-            ", ".join(extreme) if extreme else blame_sensors(values, reading.plant_id)
+    flags = []
+    if ac_on and not occupied:
+        flags.append(
+            (
+                "cooling_empty",
+                f"{r.temperature:.1f}C, RH {r.humidity:.0f}%, "
+                f"no motion for {still or 0}s — cooling an empty room",
+            )
         )
 
-    # ========================================================
-    # CREATE SUPABASE ROW
-    # ========================================================
+    # still_seconds is overwritten with our own count so the dashboard's
+    # "no motion for ..." note and this rule can never disagree.
+    return flags, {"occupied": occupied, "ac_on": ac_on, "still_seconds": still}
 
-    row = {
-        "recorded_at": reading.recorded_at,
-        "plant_id": reading.plant_id,
-        "ambient_temperature": reading.ambient_temperature,
-        "humidity": reading.humidity,
-        "light_intensity": reading.light_intensity,
-        "sound_level": reading.sound_level,
-        "is_anomaly": is_anomaly,
-        "anomaly_score": score,
-        "anomaly_sensor": anomaly_sensor,
-    }
 
-    # ========================================================
-    # INSERT INTO SUPABASE
-    # ========================================================
+RULES = {1: storage_rules, 2: room_rules}
 
+
+def baseline(spoke: int, limit: int = 200) -> dict:
+    """
+    Each sensor's normal range for this spoke, from its own recent history.
+
+    Recomputed per reading rather than fitted once: no calibration step, and
+    it re-learns by itself when a cube is moved somewhere new.
+    """
     try:
-        stored = supabase.table("plant_readings").insert(row).execute()
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Supabase insert failed: {e}")
-
-    # ========================================================
-    # GENERATE INSIGHT (background, anomalies only)
-    # ========================================================
-    # Queued after the response is sent, so the Arduino never waits on the
-    # LLM. The row is updated a second or two later; the dashboard polls
-    # anyway, so it appears on its own.
-
-    # An explanation is written when a run of anomalies STARTS, so a stuck
-    # sensor doesn't regenerate the same paragraph every 10 seconds.
-    #
-    # But a run that never ends must not go silent forever, so we also
-    # re-fire if nothing has been written for COOLDOWN_MINUTES.
-    should_explain = False
-
-    if is_anomaly:
-        recent = (
-            supabase.table("plant_readings")
-            .select("id,recorded_at,is_anomaly,insight")
-            .eq("plant_id", reading.plant_id)
-            .neq("id", stored.data[0]["id"])
+        rows = (
+            supabase.table(TABLE)
+            .select("temperature,humidity,light,sound")
+            .eq("spoke", spoke)
             .order("recorded_at", desc=True)
-            .limit(200)
+            .limit(limit)
             .execute()
             .data
         )
+    except Exception:
+        return {}
 
-        # No previous row at all: this is the very first reading.
-        if not recent:
-            should_explain = True
-        elif not recent[0].get("is_anomaly"):
-            # Previous reading was fine, so a new run just began.
-            should_explain = True
+    out = {}
+    for field in ("temperature", "humidity", "light", "sound"):
+        past = sorted(r[field] for r in rows if r.get(field) is not None)
+        if len(past) >= 30:
+            out[field] = (past[int(len(past) * 0.05)], past[int(len(past) * 0.95)])
+    return out
+
+
+def score_reading(values: dict, ranges: dict) -> tuple:
+    """
+    How far outside normal this reading sits, and which sensor is worst.
+
+    Negative like an Isolation Forest score, so the dashboard reads the same
+    way it always did: 0 is ordinary, more negative is stranger.
+
+    `values` holds only the scene's watched sensors, so a sensor that is
+    charted but not watched — light, sound — can never be blamed. If the
+    scene watches nothing the score is None and the panel hides the line
+    rather than showing a permanent 0.000.
+    """
+    if not values:
+        return None, None
+
+    worst_name = None
+    worst_distance = 0.0
+
+    for field, value in values.items():
+        if value is None or field not in ranges:
+            continue
+
+        low, high = ranges[field]
+        width = (high - low) or 1.0
+
+        if value < low:
+            distance = (low - value) / width
+        elif value > high:
+            distance = (value - high) / width
         else:
-            # Mid-run. Explain again only if it has been quiet a while.
-            last_explained = next(
-                (r["recorded_at"] for r in recent if r.get("insight")), None
-            )
-            if last_explained is None:
-                should_explain = True
-            else:
-                # Compare against THIS reading's timestamp, not wall-clock
-                # now. The readings carry their own times, and using now()
-                # makes the cooldown wrong for any backfilled or delayed
-                # batch.
-                try:
-                    age = _parse(reading.recorded_at) - _parse(last_explained)
-                    should_explain = age > timedelta(minutes=COOLDOWN_MINUTES)
-                except ValueError:
-                    should_explain = False
+            continue
 
-        print(
-            f"Reading {stored.data[0]['id']}: anomaly, "
-            f"explain={should_explain}"
+        if distance > worst_distance:
+            worst_distance = distance
+            worst_name = field
+
+    return -round(worst_distance / 10, 3), worst_name
+
+
+def recent(spoke: int, limit: int = 10) -> list:
+    """Last few rows, oldest first. Used for the explanation's trend lines."""
+    try:
+        rows = (
+            supabase.table(TABLE)
+            .select("recorded_at,temperature,humidity,light,sound")
+            .eq("spoke", spoke)
+            .order("recorded_at", desc=True)
+            .limit(limit)
+            .execute()
+            .data
         )
+        return [{"at": r["recorded_at"], **r} for r in reversed(rows)]
+    except Exception:
+        return []
 
-    if should_explain:
+
+def explain(spoke: int, row_id: int, values: dict, reasons: list) -> None:
+    """Ask Groq what is going on and write it onto the row the dashboard is
+    already reading. Runs in the background so the board never waits."""
+    try:
+        result = insight_mod.generate(
+            spoke, SCENES[spoke]["name"], values, reasons, recent(spoke)
+        )
+        supabase.table(TABLE).update({"insight": result}).eq("id", row_id).execute()
+        print(f"  INSIGHT [{SCENES[spoke]['name']}] {result.get('summary', '')}")
+    except Exception as e:
+        print(f"  Insight failed: {type(e).__name__}: {e}")
+
+
+@app.post("/readings", status_code=201)
+def ingest(
+    reading: Reading,
+    background: BackgroundTasks,
+    x_device_key: str = Header(default=""),
+):
+    if x_device_key != DEVICE_KEY:
+        raise HTTPException(status_code=401, detail="bad device key")
+
+    scene = SCENES.get(reading.spoke)
+    if scene is None:
+        raise HTTPException(status_code=400, detail=f"unknown spoke {reading.spoke}")
+
+    now = datetime.now(timezone.utc)
+
+    # One lookup, used by both the rules and the score. Scene 1's door needs
+    # the light range from it, so it has to come first.
+    ranges = baseline(reading.spoke)
+
+    rule_flags, state = RULES[reading.spoke](reading, scene, ranges)
+    flag_names = {name for name, _ in rule_flags}
+    reasons = [m for _, m in rule_flags]
+
+    readings_by_name = {
+        "temperature": reading.temperature,
+        "humidity": reading.humidity,
+        "light": reading.light,
+        "sound": reading.sound,
+    }
+    watched = {f: readings_by_name[f] for f in scene["watch"]}
+    score, blamed = score_reading(watched, ranges)
+
+    # Either signal is enough: the rules catch what each scene is for, the
+    # score catches anything simply out of character for this spoke.
+    if blamed and not rule_flags:
+        rule_flags = [(blamed, f"{blamed.title()} is outside its normal range")]
+        flag_names = {blamed}
+        reasons = [m for _, m in rule_flags]
+
+    # --- buzzer -----------------------------------------------------------
+    # Decided here rather than on the board, because the board knows neither
+    # what counts as an anomaly nor what this cube's normal light looks like.
+    # The sketch just does as it is told by the reply to this POST.
+    buzzer = reading.buzzer
+    if reading.spoke == 1:
+        if state.get("door_open"):
+            snooze_until[1] = now + timedelta(seconds=scene["snooze_seconds"])
+
+        until = snooze_until.get(1)
+        buzzer = bool(rule_flags) and not (until and now < until)
+
+    row = {
+        "recorded_at": now.isoformat(),
+        "spoke": reading.spoke,
+        "temperature": reading.temperature,
+        "humidity": reading.humidity,
+        "light": reading.light,
+        "sound": reading.sound,
+        "motion": reading.motion,
+        "still_seconds": reading.still_seconds,
+        "buzzer": buzzer,
+        "flagged": bool(rule_flags),
+        "reasons": reasons,
+        "anomaly_score": score,
+        # A sensor name when the baseline blamed one, otherwise the rule's
+        # own label — so "Caused by" says something either way.
+        "anomaly_sensor": (
+            blamed.title()
+            if blamed
+            else FLAG_LABEL.get(rule_flags[0][0]) if rule_flags else None
+        ),
+        # door_open for scene 1, occupied/ac_on for scene 2. A scene only
+        # writes the columns it has an opinion about; the rest stay null.
+        **state,
+    }
+
+    # Written here and not in the background, so a failure is visible in this
+    # response and in the board's serial monitor instead of only in a log
+    # nobody is watching.
+    written = None
+    error = None
+    try:
+        result = supabase.table(TABLE).insert(row).execute()
+        written = result.data[0]["id"] if result.data else None
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+        print(f"  SUPABASE WRITE FAILED: {error}")
+
+    # Explain once when something starts, not once per reading. A stuck
+    # sensor would otherwise bill you for the same paragraph every 2 seconds.
+    started = flag_names - active_flags[reading.spoke]
+    active_flags[reading.spoke] = flag_names
+
+    if started and written is not None:
         background.add_task(
-            insight.generate_and_store,
-            supabase,
-            stored.data[0]["id"],
-            reading.plant_id,
-            all_values,
-            score,
-            anomaly_sensor,
+            explain,
+            reading.spoke,
+            written,
+            {
+                "temperature": reading.temperature,
+                "humidity": reading.humidity,
+                "light": reading.light,
+                "sound": reading.sound,
+            },
+            reasons,
         )
 
-    # ========================================================
-    # RETURN RESULT
-    # ========================================================
-
-    return Verdict(
-        id=stored.data[0]["id"],
-        plant_id=reading.plant_id,
-        recorded_at=reading.recorded_at,
-        is_anomaly=is_anomaly,
-        anomaly_score=score,
-        anomaly_data=anomaly_data,
-        anomaly_sensor=anomaly_sensor,
+    # --- terminal ---
+    line = (
+        f"{now.astimezone().strftime('%H:%M:%S')}  "
+        f"{scene['name']:<8} "
+        f"T {reading.temperature:5.1f}  H {reading.humidity:5.1f}"
     )
+    if reading.light is not None:
+        line += f"  L {reading.light:4.0f}"
+    if reading.sound is not None:
+        line += f"  S {reading.sound:4.0f}"
+    # The raw PIR value next to the count we derived from it: if the board
+    # never sends PIR=1, the problem is the sketch, not this rule.
+    if reading.motion is not None:
+        line += f"  PIR {1 if reading.motion else 0}"
+    still = state.get("still_seconds", reading.still_seconds)
+    if still is not None:
+        line += f"  still {still:4d}s"
+    if buzzer:
+        line += "  BUZZER"
+
+    # The same state the dashboard tiles show, so the terminal and the
+    # screen can be compared at a glance while you are testing.
+    if state.get("door_open") is not None:
+        line += "  DOOR OPEN" if state["door_open"] else "  door shut"
+    if state.get("occupied") is not None:
+        line += "  occupied" if state["occupied"] else "  EMPTY"
+    if state.get("ac_on") is not None:
+        line += "  AC on" if state["ac_on"] else "  ac off"
+
+    line += f"   -> row {written}" if written else "   -> NOT SAVED"
+    if rule_flags:
+        line += "   <-- " + "; ".join(reasons)
+
+    print(line)
+
+    # "buzzer" is an instruction, not a report: the sketch reads it off this
+    # reply and drives the pin to match.
+    return {"ok": error is None, "row_id": written, "error": error,
+            "flagged": bool(rule_flags), "reasons": reasons,
+            "buzzer": bool(buzzer)}
 
 
-@app.get("/readings")
-def recent(plant_id: int = 1, limit: int = 60):
-    rows = (
-        supabase.table("plant_readings")
-        .select("*")
-        .eq("plant_id", plant_id)
-        .order("recorded_at", desc=True)
-        .limit(min(limit, 500))
-        .execute()
-        .data
-    )
-    return list(reversed(rows))
+class ChatRequest(BaseModel):
+    spoke: int = 1
+    messages: list = []
 
 
-@app.post("/chat", response_model=ChatReply)
+@app.post("/chat")
 def chat(req: ChatRequest):
-    """
-    Ask the LLM about the current readings. No device key: this is called
-    from the browser, which can't hold a secret. Keep the API on localhost
-    or put a real auth layer in front before exposing it.
-    """
-    if not req.messages:
-        raise HTTPException(status_code=400, detail="No messages provided")
+    """Questions about what the sensors have been doing."""
+    rows = recent(req.spoke, 15)
 
-    rows = (
-        supabase.table("plant_readings")
-        .select("recorded_at,ambient_temperature,humidity,light_intensity,sound_level,insight")
-        .eq("plant_id", req.plant_id)
-        .order("recorded_at", desc=True)
-        .limit(15)
-        .execute()
-        .data
+    trend = "\n".join(
+        "  "
+        + "  ".join(
+            f"{k}={r[k]:.1f}"
+            for k in ("temperature", "humidity", "light", "sound")
+            if r.get(k) is not None
+        )
+        for r in rows
     )
 
-    latest_insight = next(
-        (r["insight"]["summary"] for r in rows if r.get("insight")), None
+    # The same briefing the written explanation uses, so the chat and the
+    # insight panel never contradict each other about what the sensors mean.
+    system = (
+        f"{insight_mod.SCENE_BRIEF.get(req.spoke, '')}\n\n"
+        f"Answer in two or three sentences unless asked for more. Say what "
+        f"the sensors show and what is worth checking. Never claim to know "
+        f"what is in the space or who is in the room.\n\n"
+        f"Recent readings, oldest to newest:\n{trend}"
     )
 
-    # Only the last few turns go to the model, so a long chat can't grow the
-    # prompt without bound.
-    history = [m.model_dump() for m in req.messages][-10:]
-
-    messages = insight.build_chat_messages(rows, history, latest_insight)
+    messages = [{"role": "system", "content": system}]
+    for m in req.messages[-10:]:
+        if m.get("role") in ("user", "assistant") and m.get("content"):
+            messages.append({"role": m["role"], "content": m["content"][:4000]})
 
     try:
-        return ChatReply(reply=insight.call_groq_text(messages))
+        return {"reply": insight_mod.chat(messages)}
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"{type(e).__name__}: {e}")
 
 
-class CalibrateRequest(BaseModel):
-    plant_id: int = 1
-    target: int = 200
+# --- arms ---------------------------------------------------------------
+# Serial only flows board -> hub, so the API cannot command a cube directly.
+# It records the wanted position and the cube picks it up.
+
+arms_folded = {"folded": False}
 
 
-def reload_model() -> None:
-    """Pull the freshly written files into THIS process."""
-    global model, BASELINES, DERIVED_BASELINE
-
-    loaded = joblib.load(MODEL_PATH)
-    model = loaded["model"] if isinstance(loaded, dict) else loaded
-    BASELINES = load_baselines()
-    DERIVED_BASELINE = {}
+@app.get("/override")
+def get_override(spoke: int = 2):
+    """Whether presence is being forced empty for a demo."""
+    return {"spoke": spoke, "force_empty": bool(force_empty.get(spoke))}
 
 
-@app.post("/calibrate")
-def calibrate(req: CalibrateRequest):
-    """
-    Start learning the room from scratch, beginning now.
-
-    Readings already in the database describe wherever the device used to be,
-    so they are deliberately ignored. Scoring also stops until the new model
-    is ready — the old one describes the old environment and would flag
-    everything.
-    """
-    global model
-
-    session = setup_model.start_session(req.plant_id, req.target)
-    model = None
-
-    print(f"Calibration started: collecting {req.target} readings")
-    return {"ok": True, "state": session["state"], "target": req.target}
-
-
-@app.get("/calibrate/status")
-def calibrate_status():
-    return setup_model.read_session()
-
-
-# --- arms -----------------------------------------------------------------
-# Serial only flows Arduino -> bridge, so the API cannot command the board
-# directly. Instead it records the wanted position here; the bridge polls
-# this and writes a single letter down the same serial port.
-
-ARMS_PATH = Path("arms.json")
-
-
-class ArmsRequest(BaseModel):
-    folded: bool
-
-
-def read_arms() -> dict:
-    if ARMS_PATH.exists():
-        return json.loads(ARMS_PATH.read_text())
-    return {"folded": False}
-
-
-@app.post("/arms")
-def set_arms(req: ArmsRequest):
-    ARMS_PATH.write_text(json.dumps({"folded": req.folded}))
-    print(f"Arms set to {'folded' if req.folded else 'open'}")
-    return {"ok": True, "folded": req.folded}
+@app.post("/override")
+def set_override(req: dict):
+    spoke = int(req.get("spoke", 2))
+    force_empty[spoke] = bool(req.get("force_empty"))
+    print(f"  Presence override: spoke {spoke} "
+          f"{'FORCED EMPTY' if force_empty[spoke] else 'back to the sensor'}")
+    return {"spoke": spoke, "force_empty": force_empty[spoke]}
 
 
 @app.get("/arms")
 def get_arms():
-    return read_arms()
+    return arms_folded
+
+
+@app.post("/arms")
+def set_arms(req: dict):
+    arms_folded["folded"] = bool(req.get("folded"))
+    print(f"  Arms {'folded' if arms_folded['folded'] else 'open'}")
+    return arms_folded
+
+
+@app.get("/debug")
+def debug():
+    """What is actually in the table, so an empty dashboard is never a mystery."""
+    out = {"table": TABLE, "url": url}
+    try:
+        total = supabase.table(TABLE).select("id", count="exact").limit(1).execute()
+        out["total_rows"] = total.count
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+        return out
+
+    for spoke in SCENES:
+        try:
+            rows = (
+                supabase.table(TABLE)
+                .select("*")
+                .eq("spoke", spoke)
+                .order("recorded_at", desc=True)
+                .limit(1)
+                .execute()
+                .data
+            )
+            out[f"spoke_{spoke}"] = rows[0] if rows else "no rows"
+        except Exception as e:
+            out[f"spoke_{spoke}"] = f"{type(e).__name__}: {e}"
+
+    return out
 
 
 @app.get("/health")
 def health():
     return {
-        "status": "ok",
-        "model": type(model).__name__,
-        "features": FEATURES,
-        "baselines": BASELINES or {"derived": DERIVED_BASELINE},
+        "ok": True,
+        "version": VERSION,
+        "running": str(Path(__file__).resolve()),
+        "table": TABLE,
+        "groq": bool(os.getenv("GROQ_API_KEY")),
     }
